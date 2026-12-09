@@ -9,11 +9,16 @@ public class BranchesController : ApiControllerBase
 {
     private readonly IBranchService _branches;
     private readonly ICollectionService _collections;
+    private readonly IDueReportService _dues;
 
-    public BranchesController(IBranchService branches, ICollectionService collections)
+    public BranchesController(
+        IBranchService branches,
+        ICollectionService collections,
+        IDueReportService dues)
     {
         _branches = branches;
         _collections = collections;
+        _dues = dues;
     }
 
     [HttpGet]
@@ -64,5 +69,14 @@ public class BranchesController : ApiControllerBase
         }
 
         return FromResult(await _collections.GetDailyAsync(branchId, parsed, cancellationToken));
+    }
+
+    [HttpGet("{branchId:long}/dues")]
+    public async Task<ActionResult<BranchDueReportDto>> GetDues(
+        long branchId,
+        [FromQuery] bool onlyWithDue = false,
+        CancellationToken cancellationToken = default)
+    {
+        return FromResult(await _dues.GetBranchDuesAsync(branchId, onlyWithDue, cancellationToken));
     }
 }

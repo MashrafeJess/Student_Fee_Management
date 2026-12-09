@@ -13,6 +13,7 @@ public static class DependencyInjection
         services.AddScoped<IStudentService, StudentService>();
         services.AddScoped<IPaymentService, PaymentService>();
         services.AddScoped<ICollectionService, CollectionService>();
+        services.AddScoped<IDueReportService, DueReportService>();
 
         return services;
     }
