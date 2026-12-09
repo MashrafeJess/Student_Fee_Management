@@ -27,6 +27,19 @@ public class FeeLedgerDbContext : DbContext
 
     public DbSet<PaymentReversal> PaymentReversals => Set<PaymentReversal>();
 
+    /// <summary>
+    /// Next gapless receipt number for a branch. Only valid inside a LINQ query, and only inside the
+    /// payment transaction: a rolled back payment must give its number back.
+    /// </summary>
+    public static string NextReceiptNo(long branchId) =>
+        throw new NotSupportedException("Only usable inside a LINQ query.");
+
+    /// <summary>
+    /// Takes the transaction-scoped lock on one student's ledger. Only valid inside a LINQ query.
+    /// </summary>
+    public static bool LockStudentLedger(long studentId) =>
+        throw new NotSupportedException("Only usable inside a LINQ query.");
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -38,6 +51,9 @@ public class FeeLedgerDbContext : DbContext
             .IncrementsBy(1)
             .HasMin(1)
             .HasMax(999);
+
+        modelBuilder.HasDbFunction(() => NextReceiptNo(default)).HasName("fee_next_receipt_no");
+        modelBuilder.HasDbFunction(() => LockStudentLedger(default)).HasName("fee_lock_student");
 
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(FeeLedgerDbContext).Assembly);
     }
