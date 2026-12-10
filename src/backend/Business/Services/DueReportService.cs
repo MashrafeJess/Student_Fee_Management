@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -9,8 +10,13 @@ namespace Business.Services;
 public class DueReportService : IDueReportService
 {
     private readonly FeeLedgerDbContext _db;
+    private readonly ICacheStore _cache;
 
-    public DueReportService(FeeLedgerDbContext db) => _db = db;
+    public DueReportService(FeeLedgerDbContext db, ICacheStore cache)
+    {
+        _db = db;
+        _cache = cache;
+    }
 
     public async Task<ServiceResult<BranchDueReportDto>> GetBranchDuesAsync(
         long branchId,
@@ -26,6 +32,15 @@ public class DueReportService : IDueReportService
             return ServiceResult<BranchDueReportDto>.Fail(
                 ServiceError.NotFound,
                 $"Branch {branchId} was not found.");
+        }
+
+        var cacheGroup = CacheKeys.DuesGroup(branchId);
+        var cacheField = CacheKeys.DuesField(onlyWithDue);
+        var cached = await _cache.GetFromGroupAsync<BranchDueReportDto>(cacheGroup, cacheField, cancellationToken);
+
+        if (cached is not null)
+        {
+            return ServiceResult<BranchDueReportDto>.Ok(cached);
         }
 
         var students = _db.Students
@@ -53,7 +68,7 @@ public class DueReportService : IDueReportService
             .OrderBy(p => p.ProgramName)
             .ToListAsync(cancellationToken);
 
-        return ServiceResult<BranchDueReportDto>.Ok(new BranchDueReportDto
+        var report = new BranchDueReportDto
         {
             BranchId = branch.Id,
             BranchName = branch.Name,
@@ -62,6 +77,10 @@ public class DueReportService : IDueReportService
             TotalPaid = programs.Sum(p => p.TotalPaid),
             TotalDue = programs.Sum(p => p.TotalDue),
             Programs = programs
-        });
+        };
+
+        await _cache.SetInGroupAsync(cacheGroup, cacheField, report, CacheKeys.ReportTtl, cancellationToken);
+
+        return ServiceResult<BranchDueReportDto>.Ok(report);
     }
 }

@@ -1,6 +1,7 @@
 using Business;
 using Database.Context;
 using Microsoft.EntityFrameworkCore;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -10,7 +11,7 @@ builder.Services.AddOpenApi();
 builder.Services.AddDbContext<FeeLedgerDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
 
-builder.Services.AddBusinessServices();
+builder.Services.AddBusinessServices(builder.Configuration.GetConnectionString("Redis"));
 
 builder.Services.AddCors(options =>
     options.AddDefaultPolicy(policy => policy
@@ -27,6 +28,11 @@ app.UseExceptionHandler("/error");
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    app.UseSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/openapi/v1.json", "Student Fee & Due Ledger v1");
+        options.RoutePrefix = "swagger";
+    });
 }
 
 app.UseCors();
@@ -39,6 +45,15 @@ app.Map("/error", (HttpContext context) =>
         detail: "The request could not be completed. Please try again.",
         statusCode: StatusCodes.Status500InternalServerError));
 
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/health", (IServiceProvider services) =>
+{
+    var redis = services.GetService<IConnectionMultiplexer>();
+
+    return Results.Ok(new
+    {
+        status = "ok",
+        cache = redis is null ? "disabled" : redis.IsConnected ? "connected" : "unavailable"
+    });
+});
 
 app.Run();

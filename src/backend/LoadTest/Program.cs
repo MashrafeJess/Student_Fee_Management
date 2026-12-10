@@ -177,12 +177,74 @@ foreach (var studentId in students)
 failures += Check("no student overpaid", overpaid == 0, $"{overpaid} of {students.Count} over their payable");
 failures += Check("paid total matches ledger", mismatched == 0, $"{mismatched} of {students.Count} disagree");
 
+// ---------------------------------------------------------------- read load
+// Reads are what a cashier actually does all day, and the only place the cache can help, so
+// they are measured against the branch that was just loaded with payments.
+if (options.Reads > 0)
+{
+    Console.WriteLine();
+    Console.WriteLine($"READ LOAD ({options.Reads} requests each, {options.Concurrency} concurrent)");
+    Console.WriteLine("---------");
+
+    string[] readPaths =
+    [
+        $"/branches/{branch.Id}/collections?date={today:yyyy-MM-dd}",
+        $"/branches/{branch.Id}/dues",
+        "/programs",
+        "/branches"
+    ];
+
+    foreach (var path in readPaths)
+    {
+        var (perSecond, p50, p99) = await MeasureReadsAsync(path, options.Reads, options.Concurrency);
+        var label = path.Length > 40 ? path[..40] + "..." : path;
+
+        Console.WriteLine($"  {label,-44}{perSecond,7:F0} req/s   p50 {p50,4} ms   p99 {p99,5} ms");
+    }
+}
+
 Console.WriteLine();
 Console.WriteLine(failures == 0 ? "ALL CHECKS PASSED" : $"{failures} CHECK(S) FAILED");
 
 return failures == 0 ? 0 : 1;
 
 // ---------------------------------------------------------------- helpers
+async Task<(double PerSecond, long P50, long P99)> MeasureReadsAsync(string path, int count, int concurrency)
+{
+    for (var i = 0; i < 3; i++)
+    {
+        using var warm = await http.GetAsync(path);
+    }
+
+    var times = new long[count];
+    var gate = new SemaphoreSlim(concurrency);
+    var clock = Stopwatch.StartNew();
+
+    await Task.WhenAll(Enumerable.Range(0, count).Select(async i =>
+    {
+        await gate.WaitAsync();
+
+        try
+        {
+            var one = Stopwatch.StartNew();
+            using var response = await http.GetAsync(path);
+            await response.Content.ReadAsByteArrayAsync();
+            one.Stop();
+            times[i] = one.ElapsedMilliseconds;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }));
+
+    clock.Stop();
+
+    var ordered = times.Order().ToArray();
+
+    return (count / clock.Elapsed.TotalSeconds, Percentile(ordered, 50), Percentile(ordered, 99));
+}
+
 int Check(string label, bool ok, string detail)
 {
     Console.WriteLine($"  [{(ok ? "PASS" : "FAIL")}] {label,-38} {detail}");
@@ -226,7 +288,7 @@ async Task<T> GetAsync<T>(string path)
     return (await response.Content.ReadFromJsonAsync<T>(json))!;
 }
 
-internal sealed record LoadOptions(string BaseUrl, int Students, int Concurrency, int Payments, long Amount)
+internal sealed record LoadOptions(string BaseUrl, int Students, int Concurrency, int Payments, long Amount, int Reads)
 {
     public static LoadOptions Parse(string[] args)
     {
@@ -235,6 +297,7 @@ internal sealed record LoadOptions(string BaseUrl, int Students, int Concurrency
         var concurrency = 64;
         var payments = 1000;
         var amount = 100L;
+        var reads = 500;
 
         for (var i = 0; i + 1 < args.Length; i += 2)
         {
@@ -245,10 +308,11 @@ internal sealed record LoadOptions(string BaseUrl, int Students, int Concurrency
                 case "--concurrency": concurrency = int.Parse(args[i + 1]); break;
                 case "--payments": payments = int.Parse(args[i + 1]); break;
                 case "--amount": amount = long.Parse(args[i + 1]); break;
+                case "--reads": reads = int.Parse(args[i + 1]); break;
             }
         }
 
-        return new LoadOptions(baseUrl, students, concurrency, payments, amount);
+        return new LoadOptions(baseUrl, students, concurrency, payments, amount, reads);
     }
 }
 
