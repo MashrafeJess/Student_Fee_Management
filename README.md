@@ -44,6 +44,8 @@ dotnet ef database update --project Database --startup-project WebAPI
 dotnet run --project WebAPI --launch-profile http
 ```
 
+To run the tests, see [Running the tests](#running-the-tests) below.
+
 The API is then on `http://localhost:8080`. `GET /health` answers
 `{"status":"ok","cache":"connected"}` — `cache` reads `unavailable` if Redis is configured but
 unreachable, and `disabled` if no Redis connection string is set. The API works in all three cases.
@@ -152,10 +154,11 @@ Swagger UI at `/swagger` documents all of these and can call them directly.
 Error responses are RFC 7807 problem documents: `400` invalid input, `404` unknown id,
 `409` already reversed / duplicate, `422` more than the due.
 
-## Load test
+## Running the tests
 
-A self-contained load test lives in `src/backend/LoadTest/`. It needs no extra tooling and no
-database credentials — everything goes through the public API.
+There is one test suite: a load test that also asserts correctness. It lives in
+`src/backend/LoadTest/`, needs no extra tooling and no database credentials, and drives everything
+through the public API. Start the API first, then:
 
 ```bash
 cd src/backend

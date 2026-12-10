@@ -1,185 +1,169 @@
 # Decisions
 
-Why this system is built the way it is. Each entry is a choice that had a plausible alternative,
-so the reasoning is worth recording.
+Three things, in order: what I assumed where the spec is silent and why, what trade-offs I took,
+and what I would change before this went to production.
 
-## 1. The database enforces the money rules, not just the application
+---
 
-Every rule the brief calls mandatory is expressed as a constraint or trigger in PostgreSQL, and
-only then as a check in C#:
+# 1. Assumptions where the spec is silent
 
-| Rule | Where it is actually enforced |
+## 1.1 Receipt numbers are 3 branch digits + 7 serial digits
+
+The spec says a receipt number must be 10 digits and must make the issuing branch recognisable. It
+does not say how to split them. I chose `BBBNNNNNNN` — `0070000027` is branch 007, receipt 27.
+
+Three digits allow 999 branches, seven allow 9,999,999 receipts per branch. Both ceilings raise an
+explicit error rather than wrapping or silently widening the number.
+
+## 1.2 "No gaps" means no gaps *per branch*, not globally
+
+A single global series would mean every branch in the country contending for one counter. Per-branch
+also follows from 1.1: the branch prefix is part of the number, so each branch necessarily has its
+own series. Each branch's receipts run `0000001, 0000002, …` with nothing skipped.
+
+## 1.3 Discount rounds half-up to whole taka, on the total
+
+The spec gives a discount percentage but no rounding rule, and percentages produce fractions: 50%
+of 175 is 87.5.
+
+I round **half-up** — 87.5 becomes 88 — so the discount never shrinks because of rounding, which is
+the easier direction to defend at a counter. .NET's default is banker's rounding, which would give
+88 here but 86 for 172.5; inconsistent in a way a student would notice.
+
+The discount applies to the **sum** of the courses, not to each course separately. Rounding once
+avoids accumulating per-course rounding error.
+
+## 1.4 Fees are frozen at enrolment
+
+The spec does not say what happens to an enrolled student when a course fee later changes. I assumed
+**nothing** — the fee is copied into `student_courses` at enrolment, so changing a course's price
+affects only future enrolments.
+
+A student who agreed to pay 29,750 does not owe more because the institute raised a price afterwards.
+Verified: raising a course 12,000 → 20,000 left an enrolled student's payable unchanged.
+
+## 1.5 A reversal increases the due
+
+The spec does not state the direction. A reversal gives money back, so it was never really paid: the
+student's `total_paid` drops and their due goes **up** by that amount.
+
+## 1.6 Reversals are full-amount, once per payment
+
+No partial reversals — `ReversePaymentRequest` carries a reason, not an amount. A payment is either
+reversed whole or not at all, and only once (`ux_payment_reversals_payment`). Partial refunds are a
+different business operation and inventing one the spec never asked for would add a second way for
+the paid total to drift.
+
+## 1.7 A payment counts on its own Bangladesh day; a reversal on the day it is made
+
+For the daily collection report. A payment taken on the 8th stays in the 8th's report even if it is
+reversed on the 10th; the reversal appears in the 10th's report. This keeps each day's cash figure
+matching what the branch actually handled that day, instead of silently rewriting a closed day.
+
+Bangladesh day, not UTC day, because the report is read in Dhaka.
+
+## 1.8 Money is whole taka
+
+Stored as `long`, not `decimal`. Fees, payments and dues are integers; no paisa anywhere. Integer
+arithmetic cannot drift, and course fees in this domain are round numbers. Only the discount
+*percentage* is `decimal`, so 12.5% is expressible.
+
+## 1.9 Overpayment is rejected, not banked
+
+An amount above the remaining due returns 422 with the exact amount that can be taken. The
+alternative — accepting it as credit — invents an advance-balance concept the spec does not have.
+
+## 1.10 No authentication; cashier is a free-text name
+
+The spec never mentions users, login or roles, so there are none. `cashierName` and `reversedBy` are
+strings the client supplies, recorded for the audit trail but not verified. A half-built login would
+be worse than an honestly absent one. See 3.1.
+
+## 1.11 A student belongs to one branch and one program
+
+`Student` carries a single `BranchId` and `ProgramId`, with courses drawn from that program. Someone
+enrolling in a second program is a second student record.
+
+## 1.12 Mobile numbers are indexed but not unique
+
+Indexed for search, not constrained. Siblings sharing a guardian's number is ordinary, and a
+uniqueness error at the counter would be an obstacle, not a safeguard.
+
+## 1.13 Deviation: the two folders sit under `src/`
+
+The spec asks for `backend/` and `frontend/` folders. They are at `src/backend/` and
+`src/frontend/`, keeping both solutions under one root. The separation the spec asks for is intact;
+only the nesting differs. Flagging it rather than hoping it passes unnoticed.
+
+---
+
+# 2. Trade-offs
+
+## 2.1 Money rules live in the database as well as the application
+
+Every mandatory rule is a constraint or trigger in PostgreSQL *and* a check in C#:
+
+| Rule | Enforced by |
 |---|---|
-| A student can never pay more than their payable | `ck_students_not_overpaid` |
+| Never paid beyond payable | `ck_students_not_overpaid` |
 | `total_payable = total_fee - discount_amount` | `ck_students_payable_consistent` |
-| Discount is 0–100% | `ck_students_discount_range` |
-| A receipt number is exactly 10 digits | `ck_payments_receipt_format` |
-| A payment can be reversed at most once | `ux_payment_reversals_payment` |
-| Payments and reversals are never edited or deleted | `fee_payments_immutable`, `fee_payment_reversals_immutable` |
+| Discount within 0–100 | `ck_students_discount_range` |
+| Receipt is exactly 10 digits | `ck_payments_receipt_format` |
+| One reversal per payment | `ux_payment_reversals_payment` |
+| Payments and reversals never edited or deleted | `fee_payments_immutable`, `fee_payment_reversals_immutable` |
 
-The application checks exist to return a friendly message. The database checks exist because the
-application is not the only thing that will ever touch this data — a migration, an admin with
-`psql`, or a future second service will. A money ledger whose correctness lives only in one
-service's code is one careless `UPDATE` away from being wrong.
+**Cost:** the same rule is written twice and must be kept in step.
+**Why anyway:** the application will not be the only thing that ever touches this data — a
+migration, an admin with `psql`, a future second service. Correctness that lives only in one
+service's code is one careless `UPDATE` away from gone. The C# checks exist to produce a friendly
+message; the database checks exist to be true regardless.
 
-This was verified rather than assumed: issuing `UPDATE payments SET amount = ...` and
-`DELETE FROM payments` directly in `psql` are both rejected by the triggers, and a direct
-`UPDATE students SET total_paid = total_payable + 1` is rejected by the check constraint.
+Verified: direct `UPDATE payments SET amount = …` and `DELETE FROM payments` in `psql` are both
+rejected, as is `UPDATE students SET total_paid = total_payable + 1`.
 
-**Trade-off:** the rules are now in two places and must be kept in step. Accepted, because the
-cost of a silent money error is far higher than the cost of a duplicated rule.
+## 2.2 Gapless receipts cost concurrency
 
-## 2. Gapless receipt numbers come from a counter row, not a SEQUENCE
+A PostgreSQL `SEQUENCE` is deliberately non-transactional, so a rolled-back payment would burn its
+number forever. Instead each branch has a counter row bumped by `UPDATE … RETURNING` inside the
+payment transaction, so a rollback returns the number.
 
-The brief requires a receipt series with no gaps. A PostgreSQL `SEQUENCE` cannot do this: sequences
-are deliberately non-transactional, so a rolled-back payment permanently burns its number.
+**Cost:** that row serialises payments within a branch.
+**Why anyway:** this is not an implementation limit but what "gapless and strictly ordered" means.
+Any correct implementation has the same bottleneck.
 
-Instead each branch has a row in `branch_receipt_sequences`, and the number is taken with an
-`UPDATE ... RETURNING` inside the payment transaction. If the payment rolls back, so does the
-number.
+The load test locates it rather than assuming it. 1000 payments on **one** student run at 205.6/sec;
+the same 1000 spread over **twenty** run at 130.2/sec. If the per-student lock were the limit, the
+single-student run would be slower — it is faster. Both draw on the same per-branch counter, which
+is the real serialisation point.
 
-**Trade-off:** that row is a serialisation point — two cashiers at the same branch cannot be
-issued numbers in parallel. This is not an implementation limitation but a consequence of what
-"gapless and strictly ordered" means; any correct implementation has the same bottleneck.
+Verified: 1000 concurrent payments against a student who could accept only 500 produced exactly 500
+receipts, `0000001..0000500`, and the 500 rejected payments consumed no numbers.
 
-The load test locates the bottleneck rather than assuming it. Concentrating 1000 payments on a
-single student runs at 205.6/sec, while spreading the same 1000 over twenty students runs at
-130.2/sec. If the per-student advisory lock were the limit, the single-student run would be the
-slower of the two; it is the faster one. Both draw from the same per-branch counter, so that counter
-is the real serialisation point, and spreading across students only adds row and page contention
-without relieving it.
+## 2.3 The ledger is append-only, so it only grows
 
-This was proved by the due-ceiling load test: 1000 concurrent payments against a student who could
-only accept 500 produced exactly 500 receipts numbered `0000001..0000500`. The 500 rejected
-payments consumed no numbers at all.
+A reversal inserts a row and flips a flag; it never edits or deletes the payment.
 
-## 3. Receipt format: 3-digit branch code + 7-digit serial
+**Cost:** tables grow forever, and every report must remember to exclude reversed payments.
+**Why anyway:** an audit trail that can be edited is not an audit trail.
 
-`0070000027` is branch 007, receipt 27. The brief asks that a receipt number make it clear which
-branch issued it, and that it be 10 digits. Three digits allow 999 branches and seven allow
-9,999,999 receipts per branch; exhausting either raises an explicit error rather than silently
-wrapping or widening the number.
+## 2.4 Redis caches reports, which means reports can be slightly stale
 
-The branch code itself is assigned from a sequence on branch insert, so it is stable and short
-rather than being derived from the branch's row id.
-
-## 4. No overpayment: one conditional UPDATE under a per-student lock
-
-Taking money is:
-
-```sql
-SELECT fee_lock_student(:studentId);          -- pg_advisory_xact_lock, released on commit
-UPDATE students SET total_paid = total_paid + :amount
- WHERE id = :studentId AND total_paid + :amount <= total_payable;
-```
-
-If that `UPDATE` touches 0 rows, the amount exceeded the due and the request becomes a 422. The
-check and the write are a single statement, so there is no window between "read the due" and
-"write the new total" for another cashier to slip into.
-
-The advisory lock is taken on the student, not the table, and is held only for the transaction. It
-is what makes the payment and the reversal paths serialise against each other across *all* API
-instances, not just within one process — a `lock` statement in C# would only protect a single
-server.
-
-**Verified:** 64 concurrent cashiers paying into one student with 500,000 payable and 1000 payments
-of 1000 taka produced exactly 500 accepted and exactly 500 rejected. Not 499, not 501.
-
-## 5. The ledger is append-only; a reversal is a new row
-
-Reversing a payment does not modify or delete it. It inserts a `payment_reversals` row, flips the
-payment's `is_reversed` flag, and subtracts the amount from the student's `total_paid`. The
-original payment, its receipt number and its timestamp stay exactly as they were.
-
-A reversal **increases** the student's due, because it takes back money that was previously
-counted as paid.
-
-**Trade-off:** reports must remember to exclude reversed payments, and the table grows forever.
-Both are acceptable: an audit trail that can be edited is not an audit trail.
-
-## 6. Bangladesh day is computed once, on write, and stored
-
-Timestamps are stored in UTC, but "which day did this money arrive on" is a Bangladesh question.
-Every payment carries `received_on_bd_date` and every reversal carries `reversed_on_bd_date`,
-computed at insert time by `fee_bd_date()` (UTC + 6).
-
-The daily collection report then filters on an indexed date column instead of applying a timezone
-conversion to every row at query time. The report is also immune to the server's own timezone — the
-API, the database and the browser can each be set to anything.
-
-The frontend does the same in reverse: it formats with `Intl.DateTimeFormat(..., { timeZone:
-'Asia/Dhaka' })` and converts date-time input to UTC by arithmetic, never via the browser's local
-zone. Tested on five machine timezones (Asia/Dhaka, UTC, America/New_York, Pacific/Kiritimati,
-Europe/London) with identical output.
-
-## 7. `clock_timestamp()`, not `now()`, in the future-date guards
-
-This one was a real bug, found by testing. PostgreSQL's `now()` returns the time the *transaction*
-started. The application sets `ReversedAt = DateTime.UtcNow` after opening the transaction, so a
-guard written as `reversed_at > now()` rejected every legitimate reversal as "in the future".
-
-`clock_timestamp()` returns the actual current time and is correct here. Fixed in migration
-`LedgerClockFix`.
-
-## 8. Discount rounds half-up, and the fee is frozen at enrolment
-
-`decimal.Round(..., MidpointRounding.AwayFromZero)` — 50% of 175 is 87.5, which becomes **88**, not
-87. Banker's rounding is the .NET default and would have given 88 here too but 86 for 172.5; for
-money owed by a student, consistently rounding the discount up in the student's favour is easier to
-explain at a counter.
-
-Course fees are copied into `student_courses` at enrolment. Changing a course's fee later does not
-retroactively change what an already-enrolled student owes. **Verified:** raising a course from
-12,000 to 20,000 left an enrolled student's payable at 29,750 unchanged.
-
-## 9. Idempotency lives in PostgreSQL, not Redis
-
-`POST /students/{id}/payments` and `POST /payments/{id}/reversal` accept an `Idempotency-Key`
-header. The key is stored on the payment row with a partial unique index
-(`ux_payments_idempotency_key WHERE idempotency_key IS NOT NULL`), and a replayed key returns the
-original payment instead of creating a second one.
-
-Redis would be the fashionable place for this. It is the wrong place: the key must be committed in
-the *same transaction* as the payment it protects. If the key lived in Redis, a crash between
-"write key to Redis" and "commit payment to PostgreSQL" would either double-charge a student or
-permanently block a legitimate retry. Correctness beats a saved round trip.
-
-## 10. What Redis caches, and what it deliberately does not
-
-Redis caches **reference data and reports**. It does not touch the money path.
-
-| Cached | Key | Invalidated by | TTL |
+| Cached | Key | Dropped when | TTL |
 |---|---|---|---|
-| Branch list | `fee:branches` | creating a branch | 1 h |
-| Programs with courses and fees | `fee:programs` | creating a program, changing a course fee | 1 h |
+| Branch list | `fee:branches` | a branch is created | 1 h |
+| Programs with courses and fees | `fee:programs` | a program is created, a fee changes | 1 h |
 | Daily collection report | hash `fee:collection:{branchId}`, field = date | any payment or reversal at that branch | 2 min |
 | Branch due report | hash `fee:dues:{branchId}`, field = filter | any payment, reversal or enrolment at that branch | 2 min |
 
-**Never cached:** a student's ledger (`GET /students/{id}`), the student list, and every write path.
-These are what a cashier looks at immediately before and after taking money. A stale due figure
-there would mean taking the wrong amount, so they always read live from PostgreSQL.
+**Never cached:** a student's ledger, the student list, and every write path. These are what a
+cashier reads immediately before taking money, and a stale due there means taking the wrong amount.
 
-**Reports are grouped one hash per branch.** The first implementation used one key per report and
-invalidated with a prefix `SCAN`. That was measurably wrong: with invalidation on every payment it
-cut write throughput from 143 to 112 payments/sec. Grouping each branch's reports into a single
-Redis hash turns invalidation into one O(1) `DEL` of two keys and recovered most of that.
+**Cost:** a report can lag by up to its TTL in the window between a write elsewhere and invalidation.
+**Why anyway:** reports are read far more often than money is taken, and invalidation is immediate
+for the branch that was written to. Invalidation also runs **after** the database transaction
+commits, so a reader may see an old report but never one counting a payment that rolled back.
 
-**Invalidation happens after the database transaction commits.** A reader can therefore briefly see
-an old report, but can never see a report counting a payment that PostgreSQL rolled back.
-
-**Redis is optional and failure is not fatal.** `AbortOnConnectFail = false` plus
-`BacklogPolicy.FailFast` means a cache call fails immediately when Redis is down rather than
-queueing until it times out; `RedisCacheStore` catches those failures, logs a warning and falls
-through to PostgreSQL. Leaving `ConnectionStrings:Redis` empty swaps in a no-op cache. `GET /health`
-reports `connected`, `unavailable` or `disabled`.
-
-**Verified** by pointing the API at a dead Redis port: every endpoint including the payment path
-kept working, and after the first request latency returned to normal.
-
-### Measured effect
-
-Same machine, same data, one API instance at a time — 1000 payments at 64 concurrent, then 500
-reads of each endpoint at 64 concurrent.
+Measured, same machine, one instance at a time:
 
 | | Cache off | Cache on |
 |---|---|---|
@@ -189,71 +173,94 @@ reads of each endpoint at 64 concurrent.
 | `GET /branches/{id}/dues` | 923 req/s, p50 60 ms | **2523 req/s, p50 25 ms** |
 | `GET .../collections` (1000 payments) | 118 req/s, p50 536 ms | **273 req/s, p50 206 ms** |
 
-Writes pay about 7% for the invalidation. Reads gain 2.3x to 5.2x. A fee counter does far more
-looking up than taking in, so this is the right side of the trade. The collection report gains least
-because at 1000 payments its cost is dominated by serialising the JSON, which the cache does not
-avoid.
+Writes pay ~7%; reads gain 2.3x–5.2x.
 
-## 11. Three projects, and interfaces separate from implementations
+Redis is optional: `AbortOnConnectFail = false` with `BacklogPolicy.FailFast` means a cache call
+fails immediately when Redis is down rather than queueing until timeout, and the store falls through
+to PostgreSQL. Verified by pointing the API at a dead port — every endpoint including payments kept
+working.
 
-`Database` holds entities, EF configurations and migrations; `Business` holds services, DTOs and
-caching; `WebAPI` holds controllers and host wiring. `WebAPI` depends on `Business`, which depends
-on `Database`.
+## 2.5 Idempotency keys in PostgreSQL, not Redis
 
-There is no repository layer. `DbContext` already is one — wrapping it in per-entity repositories
-that only forward to EF adds indirection without adding a seam, and makes the one place that
-genuinely needs careful SQL (the payment transaction) harder to read.
+The key is written in the **same transaction** as the payment it protects. In Redis, a crash between
+writing the key and committing the payment would either double-charge a student or permanently block
+a legitimate retry.
 
-Everything that touches the database goes through EF Core LINQ, including the two PL/pgSQL
-functions, which are mapped with `HasDbFunction` so they are called from LINQ rather than as raw
-SQL strings.
+**Cost:** a round trip to PostgreSQL instead of Redis.
+**Why anyway:** this is the one place a cache absolutely cannot be the source of truth.
 
-## 12. Errors are RFC 7807 problem documents
+## 2.6 No repository layer
 
-Services return a `ServiceResult` carrying one of `Validation`, `NotFound`, `Conflict` or
-`Unprocessable`; `ApiControllerBase` maps those to 400, 404, 409 and 422. HTTP status codes are
-chosen to mean something specific: 422 is "the request was understood but the amount exceeds the
-due", which is different from 400 "the amount is not a number".
+`DbContext` is already one. Per-entity repositories that forward to EF add indirection without a
+seam and make the one place needing careful SQL — the payment transaction — harder to read.
 
-The frontend shows `detail` from the problem document, so the message the cashier sees is the one
-the service wrote.
+**Cost:** services depend on EF directly, so swapping ORM would touch them.
+**Why anyway:** that swap is not going to happen, and pretending otherwise costs clarity now.
 
-## 13. Frontend: React Context and `fetch`, no state library
+## 2.7 No unit test project
 
-Six screens, one piece of cross-screen state (the selected branch). Redux or React Query would be
-more machinery than the problem has. The selected branch lives in a Context backed by
-`localStorage`; everything else is local to its screen.
+**Cost:** no fast feedback loop, and refactoring is riskier.
+**Why anyway:** with limited time I put the effort into a load test that asserts the mandatory rules
+against a live database under 64-way concurrency. The three real bugs in this project were all
+concurrency- and PostgreSQL-semantics bugs that unit tests with a mocked context would have missed
+entirely. See 3.6 — this is the first thing I would add, not something I think is unnecessary.
 
-Double submission is blocked twice: the button disables while a request is in flight, and each
-payment or reversal carries a fresh `Idempotency-Key`, so even a duplicate request that reaches the
-server cannot produce a second payment.
+---
 
-An `ErrorBoundary` wraps the router, because a blank white page is the worst possible failure for
-someone handling cash.
+# 3. What I would change for production
 
-## 14. Configuration and secrets
+## 3.1 Authentication, authorisation and a real audit trail
 
-`ConnectionStrings__DefaultConnection`, `ConnectionStrings__Redis` and `ASPNETCORE_URLS` override
-`appsettings.json`; the frontend reads `VITE_API_BASE_URL`. Nothing needs editing in a file to point
-the system at a different database, cache or API host.
+Today `cashierName` is whatever the client sends. In production every request would carry an
+authenticated identity, payments and reversals would record the authenticated user rather than a
+free-text string, and reversal would need a supervisor role — it is the one operation that moves
+money backwards.
 
-`appsettings.json` deliberately contains **no password**. Local development uses .NET User Secrets,
-which live outside the repository; deployment uses the environment variable. This repository is
-public, so a working credential must never be committed to it.
+## 3.2 Secrets from a secret manager
 
-## 15. Repository layout
+`appsettings.json` carries no password; local development uses .NET User Secrets and deployment uses
+environment variables. In production this would be a managed secret store with rotation, not an
+environment variable visible in a process listing.
 
-The brief asks for `backend/` and `frontend/` folders. They are at `src/backend/` and
-`src/frontend/` instead, keeping the two solutions together under one `src/` root. The separation
-the brief asks for is preserved; only the nesting differs.
+## 3.3 A current Redis, and a cache that handles stampedes
 
-## Known limitations
+Development uses the Windows Redis build, which is version 3.0.504 and long unmaintained — fine for
+`GET`/`SET`/`HSET`/`DEL`, not fine for production. I would run a current managed Redis.
 
-- **No authentication.** Cashier and branch are supplied by the client. The brief does not ask for
-  auth, and adding a half-built login would be worse than leaving the seam visible.
-- **No automated test project.** Correctness is checked by the load test, which asserts the
-  mandatory rules through the public API, and by manual verification recorded above. Unit tests
-  around `CalculateDiscount` and the payment transaction would be the first thing to add.
-- **The collection report is unpaginated.** At 1000 payments a day per branch this is fine; at
-  100,000 it would need paging.
-- **Branch codes stop at 999.**
+I would also add single-flight on cache misses. Today, if a hot report expires while under load,
+every concurrent request rebuilds it from PostgreSQL at once.
+
+## 3.4 Pagination and retention
+
+`GET /students` and the daily collection report return everything. At 1000 payments a day per branch
+this is fine; at 100,000 it is not. Both need paging, and the ledger needs an archival policy since
+it only grows.
+
+## 3.5 Observability
+
+There is no tracing, no metrics and no structured correlation between a request and the SQL it ran.
+I would add OpenTelemetry, and alert on the things that actually matter here: 422 rate, reversal
+rate, cache hit ratio, and receipt-sequence advance per branch.
+
+## 3.6 Tests
+
+A unit test project around `CalculateDiscount` and the enrolment maths, integration tests against a
+throwaway PostgreSQL (Testcontainers) covering the payment transaction and reversal, and the
+existing load test wired into CI as a gate rather than something run by hand.
+
+## 3.7 Migrations as a deploy step
+
+Migrations are applied by hand with `dotnet ef database update`. In production they would run as a
+controlled, reviewed deploy step with a rollback plan.
+
+## 3.8 Operational hardening
+
+HTTPS and HSTS; CORS restricted to known origins instead of `AllowAnyOrigin`; rate limiting on the
+payment endpoint; a tuned Npgsql pool sized against the database's `max_connections`; health checks
+split into liveness and readiness so Redis being down does not take an instance out of rotation.
+
+## 3.9 Headroom in the receipt format
+
+999 branches and 9,999,999 receipts per branch are generous but finite. Before either became
+plausible I would widen the format deliberately, with a migration, rather than discover the ceiling
+when a branch hits it.
