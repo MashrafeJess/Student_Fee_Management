@@ -28,6 +28,11 @@ app.UseExceptionHandler("/error");
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    app.UseSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/openapi/v1.json", "Student Fee & Due Ledger v1");
+        options.RoutePrefix = "swagger";
+    });
 }
 
 app.UseCors();

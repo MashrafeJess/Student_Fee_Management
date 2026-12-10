@@ -50,6 +50,14 @@ unreachable, and `disabled` if no Redis connection string is set. The API works 
 
 On Windows PowerShell use `$env:ConnectionStrings__DefaultConnection = "..."` instead of `export`.
 
+### Trying the API by hand
+
+With the API running in Development, Swagger UI is at **`http://localhost:8080/swagger`** — every
+endpoint, its request body and its responses, with "Try it out" to send real requests. The raw
+OpenAPI 3.1 document is at `http://localhost:8080/openapi/v1.json`.
+
+Both are Development-only and are not served in Production.
+
 ### Frontend
 
 In a second terminal:
@@ -135,6 +143,8 @@ request is in flight, and each action carries an `Idempotency-Key` the server de
 | `POST` | `/payments/{paymentId}/reversal` | Reverse a payment |
 | `GET` | `/branches/{branchId}/collections?date=YYYY-MM-DD` | Daily collection report |
 | `GET` | `/branches/{branchId}/dues?onlyWithDue=` | **(bonus)** Branch due total, split by program |
+
+Swagger UI at `/swagger` documents all of these and can call them directly.
 
 `POST /students/{id}/payments` and `POST /payments/{id}/reversal` accept an optional
 `Idempotency-Key` header, so a double-clicked button cannot produce two payments.
