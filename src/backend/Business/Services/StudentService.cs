@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -13,8 +14,13 @@ public class StudentService : IStudentService
     private const int MaxMobileLength = 20;
 
     private readonly FeeLedgerDbContext _db;
+    private readonly ICacheStore _cache;
 
-    public StudentService(FeeLedgerDbContext db) => _db = db;
+    public StudentService(FeeLedgerDbContext db, ICacheStore cache)
+    {
+        _db = db;
+        _cache = cache;
+    }
 
     public static long CalculateDiscount(long totalFee, decimal discountPercent) =>
         (long)decimal.Round(totalFee * discountPercent / 100m, 0, MidpointRounding.AwayFromZero);
@@ -259,6 +265,8 @@ public class StudentService : IStudentService
 
         _db.Students.Add(student);
         await _db.SaveChangesAsync(cancellationToken);
+
+        await _cache.RemoveAsync(CacheKeys.DuesGroup(request.BranchId), cancellationToken);
 
         return await GetByIdAsync(student.Id, cancellationToken);
     }

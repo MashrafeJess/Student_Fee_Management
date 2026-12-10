@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -7,15 +8,23 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Business.Services;
 
-public class ProgramService(FeeLedgerDbContext db) : IProgramService
+public class ProgramService(FeeLedgerDbContext db, ICacheStore cache) : IProgramService
 {
     private const int MaxNameLength = 200;
 
     private readonly FeeLedgerDbContext _db = db;
+    private readonly ICacheStore _cache = cache;
 
     public async Task<IReadOnlyList<ProgramDto>> GetAllAsync(CancellationToken cancellationToken = default)
     {
-        return await _db.Programs
+        var cached = await _cache.GetAsync<List<ProgramDto>>(CacheKeys.Programs, cancellationToken);
+
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var programs = await _db.Programs
             .AsNoTracking()
             .OrderBy(p => p.Name)
             .Select(p => new ProgramDto
@@ -35,6 +44,10 @@ public class ProgramService(FeeLedgerDbContext db) : IProgramService
                     .ToList()
             })
             .ToListAsync(cancellationToken);
+
+        await _cache.SetAsync(CacheKeys.Programs, programs, CacheKeys.ReferenceDataTtl, cancellationToken);
+
+        return programs;
     }
 
     public async Task<ServiceResult<ProgramDto>> CreateAsync(
@@ -131,6 +144,8 @@ public class ProgramService(FeeLedgerDbContext db) : IProgramService
         _db.Programs.Add(program);
         await _db.SaveChangesAsync(cancellationToken);
 
+        await _cache.RemoveAsync(CacheKeys.Programs, cancellationToken);
+
         return ServiceResult<ProgramDto>.Ok(new ProgramDto
         {
             Id = program.Id,
@@ -175,6 +190,8 @@ public class ProgramService(FeeLedgerDbContext db) : IProgramService
         course.UpdatedAt = DateTime.UtcNow;
 
         await _db.SaveChangesAsync(cancellationToken);
+
+        await _cache.RemoveAsync(CacheKeys.Programs, cancellationToken);
 
         return ServiceResult<CourseDto>.Ok(new CourseDto
         {

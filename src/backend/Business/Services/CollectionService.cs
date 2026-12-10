@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -6,9 +7,10 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Business.Services;
 
-public class CollectionService(FeeLedgerDbContext db) : ICollectionService
+public class CollectionService(FeeLedgerDbContext db, ICacheStore cache) : ICollectionService
 {
     private readonly FeeLedgerDbContext _db = db;
+    private readonly ICacheStore _cache = cache;
 
     public async Task<ServiceResult<DailyCollectionDto>> GetDailyAsync(
         long branchId,
@@ -24,6 +26,15 @@ public class CollectionService(FeeLedgerDbContext db) : ICollectionService
             return ServiceResult<DailyCollectionDto>.Fail(
                 ServiceError.NotFound,
                 $"Branch {branchId} was not found.");
+        }
+
+        var cacheGroup = CacheKeys.CollectionGroup(branchId);
+        var cacheField = CacheKeys.CollectionField(date);
+        var cached = await _cache.GetFromGroupAsync<DailyCollectionDto>(cacheGroup, cacheField, cancellationToken);
+
+        if (cached is not null)
+        {
+            return ServiceResult<DailyCollectionDto>.Ok(cached);
         }
 
         // A payment counts on the Bangladesh day it was received; a reversal counts on the day it
@@ -68,7 +79,7 @@ public class CollectionService(FeeLedgerDbContext db) : ICollectionService
         var paymentTotal = payments.Sum(p => p.Amount);
         var reversalTotal = reversals.Sum(r => r.Amount);
 
-        return ServiceResult<DailyCollectionDto>.Ok(new DailyCollectionDto
+        var report = new DailyCollectionDto
         {
             BranchId = branch.Id,
             BranchName = branch.Name,
@@ -80,6 +91,10 @@ public class CollectionService(FeeLedgerDbContext db) : ICollectionService
             NetTotal = paymentTotal - reversalTotal,
             Payments = payments,
             Reversals = reversals
-        });
+        };
+
+        await _cache.SetInGroupAsync(cacheGroup, cacheField, report, CacheKeys.ReportTtl, cancellationToken);
+
+        return ServiceResult<DailyCollectionDto>.Ok(report);
     }
 }

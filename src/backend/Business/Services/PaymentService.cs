@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -11,8 +12,13 @@ namespace Business.Services;
 public class PaymentService : IPaymentService
 {
     private readonly FeeLedgerDbContext _db;
+    private readonly ICacheStore _cache;
 
-    public PaymentService(FeeLedgerDbContext db) => _db = db;
+    public PaymentService(FeeLedgerDbContext db, ICacheStore cache)
+    {
+        _db = db;
+        _cache = cache;
+    }
 
     public async Task<ServiceResult<PaymentDto>> TakePaymentAsync(
         long studentId,
@@ -121,6 +127,8 @@ public class PaymentService : IPaymentService
         _db.Payments.Add(payment);
         await _db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+
+        await InvalidateBranchReportsAsync(request.BranchId, cancellationToken);
 
         return ServiceResult<PaymentDto>.Ok(new PaymentDto
         {
@@ -241,6 +249,8 @@ public class PaymentService : IPaymentService
 
         await transaction.CommitAsync(cancellationToken);
 
+        await InvalidateBranchReportsAsync(payment.BranchId, cancellationToken);
+
         var branchName = await _db.Branches
             .AsNoTracking()
             .Where(b => b.Id == payment.BranchId)
@@ -259,6 +269,15 @@ public class PaymentService : IPaymentService
             ReversedAt = reversal.ReversedAt,
             ReversedBy = reversal.ReversedBy
         });
+    }
+
+    // Cached reports are only ever dropped after the money is committed, so a reader can see an
+    // old report but never one that counts a payment the database rolled back.
+    private async Task InvalidateBranchReportsAsync(long branchId, CancellationToken cancellationToken)
+    {
+        await _cache.RemoveAsync(
+            [CacheKeys.CollectionGroup(branchId), CacheKeys.DuesGroup(branchId)],
+            cancellationToken);
     }
 
     private async Task<PaymentDto?> FindByIdempotencyKeyAsync(string key, CancellationToken cancellationToken) =>

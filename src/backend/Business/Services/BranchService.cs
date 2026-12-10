@@ -1,3 +1,4 @@
+using Business.Caching;
 using Business.Common;
 using Business.Dtos;
 using Business.Interfaces;
@@ -12,12 +13,24 @@ public class BranchService : IBranchService
     private const int MaxNameLength = 200;
 
     private readonly FeeLedgerDbContext _db;
+    private readonly ICacheStore _cache;
 
-    public BranchService(FeeLedgerDbContext db) => _db = db;
+    public BranchService(FeeLedgerDbContext db, ICacheStore cache)
+    {
+        _db = db;
+        _cache = cache;
+    }
 
     public async Task<IReadOnlyList<BranchDto>> GetAllAsync(CancellationToken cancellationToken = default)
     {
-        return await _db.Branches
+        var cached = await _cache.GetAsync<List<BranchDto>>(CacheKeys.Branches, cancellationToken);
+
+        if (cached is not null)
+        {
+            return cached;
+        }
+
+        var branches = await _db.Branches
             .AsNoTracking()
             .OrderBy(b => b.Name)
             .Select(b => new BranchDto
@@ -29,6 +42,10 @@ public class BranchService : IBranchService
                 CreatedAt = b.CreatedAt
             })
             .ToListAsync(cancellationToken);
+
+        await _cache.SetAsync(CacheKeys.Branches, branches, CacheKeys.ReferenceDataTtl, cancellationToken);
+
+        return branches;
     }
 
     public async Task<ServiceResult<BranchDto>> CreateAsync(
@@ -72,6 +89,8 @@ public class BranchService : IBranchService
 
         _db.Branches.Add(branch);
         await _db.SaveChangesAsync(cancellationToken);
+
+        await _cache.RemoveAsync(CacheKeys.Branches, cancellationToken);
 
         return ServiceResult<BranchDto>.Ok(new BranchDto
         {
