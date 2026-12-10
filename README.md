@@ -1,11 +1,13 @@
 # Student Fee & Due Ledger
 
-Backend for an IT training institute: branches, programs with courses, student enrolment with
-a percentage discount, counter payments with gapless receipt numbers, reversals, and daily
-collection reports.
+Fee and due ledger for an IT training institute: branches, programs with courses, student enrolment
+with a percentage discount, counter payments with gapless receipt numbers, reversals, and daily
+collection reports. Everything is doable from the web UI.
 
+- **Frontend** — React 18, TypeScript, Vite
 - **Backend** — .NET 10, ASP.NET Core, EF Core
 - **Database** — PostgreSQL 14+
+- **Cache** — Redis 3+ (optional at runtime)
 - **Runs on** — `http://localhost:8080`
 
 ## Layout
@@ -13,22 +15,27 @@ collection reports.
 ```
 src/
   backend/     .NET solution (Database, Business, WebAPI, LoadTest)
-  frontend/    React app
+  frontend/    React 18 + TypeScript app (Vite)
 ```
 
 ## Prerequisites
 
 - .NET SDK 10
 - PostgreSQL 14 or newer, running and reachable
+- Redis, running and reachable (optional — the API runs without it)
 - `dotnet-ef` tool: `dotnet tool install --global dotnet-ef`
+- Node.js 20 or newer (for the frontend)
 
 ## Running
 
 ```bash
 cd src/backend
 
-# 1. point at your database (optional - see Configuration below)
+# 1. point at your database - required, appsettings.json carries no password
 export ConnectionStrings__DefaultConnection="Host=localhost;Port=5432;Database=student_fee;Username=postgres;Password=yourpassword"
+
+# optional - defaults to localhost:6379; leave blank to run without caching
+export ConnectionStrings__Redis="localhost:6379"
 
 # 2. create the schema (creates the database if it does not exist)
 dotnet ef database update --project Database --startup-project WebAPI
@@ -37,19 +44,80 @@ dotnet ef database update --project Database --startup-project WebAPI
 dotnet run --project WebAPI --launch-profile http
 ```
 
-The API is then on `http://localhost:8080`. `GET /health` answers `{"status":"ok"}`.
+The API is then on `http://localhost:8080`. `GET /health` answers
+`{"status":"ok","cache":"connected"}` — `cache` reads `unavailable` if Redis is configured but
+unreachable, and `disabled` if no Redis connection string is set. The API works in all three cases.
 
 On Windows PowerShell use `$env:ConnectionStrings__DefaultConnection = "..."` instead of `export`.
+
+### Frontend
+
+In a second terminal:
+
+```bash
+cd src/frontend
+npm install
+cp .env.example .env      # optional - only if the API is not on localhost:8080
+npm run dev
+```
+
+Open `http://localhost:5173`. Pick a branch from the dropdown at the top of the page; every
+payment is taken in that branch's name, and the choice is remembered between visits.
+
+If the database is empty, start on **Setup**: create a branch, then a program with its courses.
 
 ## Configuration
 
 | Setting | Environment variable | Default |
 |---|---|---|
-| PostgreSQL connection | `ConnectionStrings__DefaultConnection` | `Host=localhost;Port=5432;Database=student_fee;Username=postgres;Password=1234` |
+| PostgreSQL connection | `ConnectionStrings__DefaultConnection` | `Host=localhost;Port=5432;Database=student_fee;Username=postgres` (no password — set one, see below) |
+| Redis connection | `ConnectionStrings__Redis` | `localhost:6379` (blank disables caching) |
 | Listen URL | `ASPNETCORE_URLS` | `http://localhost:8080` |
+| Backend URL used by the frontend | `VITE_API_BASE_URL` | `http://localhost:8080` |
 
-Environment variables override `appsettings.json`, so the database can be moved without editing
-any file.
+Environment variables override `appsettings.json`, so the database, cache and API host can all be
+moved without editing a file.
+
+### Database password
+
+`appsettings.json` contains no password, because this repository is public. Supply one either way:
+
+```bash
+# per shell, or in your deployment environment
+export ConnectionStrings__DefaultConnection="Host=localhost;Port=5432;Database=student_fee;Username=postgres;Password=yourpassword"
+```
+
+```bash
+# or store it on your machine, outside the repository, for local development
+cd src/backend
+dotnet user-secrets set "ConnectionStrings:DefaultConnection" "Host=localhost;Port=5432;Database=student_fee;Username=postgres;Password=yourpassword" --project WebAPI
+```
+
+### Caching
+
+Redis caches the branch list, the programs-and-courses list, the daily collection report and the
+branch due report. It never caches a student's ledger or any write path, and every cached report is
+dropped the moment a payment, reversal or enrolment touches that branch. If Redis is down or
+unconfigured the API serves everything from PostgreSQL instead — `GET /health` reports `connected`,
+`unavailable` or `disabled`. `DECISIONS.md` has the full reasoning and measured figures.
+
+## Screens
+
+| Screen | What it does |
+|---|---|
+| Setup | Create branches, create programs with courses, change a course fee |
+| Enrol | Name, mobile, program, one or more courses, discount %. Shows course-wise fee, discount and payable before and after saving |
+| Students | All students with program, payable, paid and due. Search by name or mobile |
+| Student details | Course-wise fee, discount, payable, paid, due; every payment and reversal; a "take money" form and a "Reverse" button per payment |
+| Daily collection | Collection report for a branch and a date |
+| Branch dues | *(bonus)* Total due at a branch, split by program |
+
+Everything can be done from the UI — no Postman or database access is needed.
+
+All dates and times are shown in Bangladesh time (Asia/Dhaka) whatever timezone the cashier's
+computer is set to, and the "received at" field is read as Bangladesh time too. Taking money or
+reversing twice in quick succession cannot produce two records: the button is disabled while the
+request is in flight, and each action carries an `Idempotency-Key` the server de-duplicates on.
 
 ## API
 
@@ -76,8 +144,8 @@ Error responses are RFC 7807 problem documents: `400` invalid input, `404` unkno
 
 ## Load test
 
-A self-contained load test lives in `src/backend/LoadTest/`. It needs no extra tooling and no database
-credentials — everything goes through the public API.
+A self-contained load test lives in `src/backend/LoadTest/`. It needs no extra tooling and no
+database credentials — everything goes through the public API.
 
 ```bash
 cd src/backend
@@ -91,71 +159,87 @@ dotnet run --project LoadTest -- --students 20 --concurrency 64 --payments 1000 
 | `--concurrency` | `64` | Requests in flight at once |
 | `--payments` | `1000` | Total payment requests |
 | `--amount` | `100` | Taka per payment |
+| `--reads` | `500` | Reads of each report endpoint after the write phase (`0` skips) |
 
-It measures throughput and latency, then re-reads the data through the API and asserts the
-rules the brief calls mandatory. A fast ledger that loses money is worthless, so the run exits
-non-zero if any check fails.
+It measures write throughput, re-reads the data through the API and asserts the rules the brief
+calls mandatory, then measures read throughput. A fast ledger that loses money is worthless, so the
+run exits non-zero if any check fails.
 
 ### Results
 
-Measured on a developer laptop (Windows 11, PostgreSQL 18 local, API and database on the same
-machine, Debug build). Latency therefore includes everything end to end.
+Measured on a developer laptop (Windows 11, PostgreSQL 18 and Redis local, API and database on the
+same machine, Debug build of the API). Latency is end to end.
 
-**Spread across 20 students — 1000 payments, 64 concurrent**
+Caching on and off were measured back to back on the same machine with one API instance running at
+a time, so the two columns are comparable to each other — not to numbers from any other run.
+
+**Writes — 1000 payments across 20 students, 64 concurrent**
+
+| | Cache off | Cache on |
+|---|---|---|
+| Throughput | 140.0 payments/sec | 130.2 payments/sec |
+| Latency p50 | 298 ms | 338 ms |
+| Latency p99 | 2453 ms | 2727 ms |
+| 201 Created | 1000 | 1000 |
+| Failed | 0 | 0 |
+
+Writes pay about 7% for cache invalidation, because every payment drops its branch's cached reports.
+
+**Reads — 500 requests per endpoint, 64 concurrent, against the branch just loaded with 1000 payments**
+
+| Endpoint | Cache off | Cache on |
+|---|---|---|
+| `GET /branches` | 2160 req/s, p50 29 ms | **7016 req/s, p50 8 ms** |
+| `GET /programs` | 1270 req/s, p50 42 ms | **6552 req/s, p50 8 ms** |
+| `GET /branches/{id}/dues` | 923 req/s, p50 60 ms | **2523 req/s, p50 25 ms** |
+| `GET /branches/{id}/collections` | 118 req/s, p50 536 ms | **273 req/s, p50 206 ms** |
+
+The collection report gains least because at 1000 payments its cost is dominated by serialising the
+JSON, which caching does not avoid.
+
+**Correctness under load** — asserted on every run, through the API only:
 
 ```
-Duration        : 4.17 s
-Throughput      : 239.9 payments/sec
-201 Created     : 1000
-422 Over due    : 0
-Other/failed    : 0
-Latency p50     : 149 ms
-Latency p95     : 942 ms
-Latency p99     : 1622 ms
-
 [PASS] receipt numbers unique                 1000 issued, 1000 distinct
 [PASS] receipt series gapless                 0000001..0001000, 1000 issued
 [PASS] every receipt is 10 digits             1000 checked
-[PASS] collection total matches accepted payments
-[PASS] no student overpaid                    0 of 20
+[PASS] collection total matches accepted payments reported 100000, expected 100000
+[PASS] no student overpaid                    0 of 20 over their payable
 [PASS] paid total matches ledger              0 of 20 disagree
 ```
 
-**All on one student — 500 payments, 64 concurrent.** The worst case: every request contends
-for the same ledger lock.
+**Due ceiling under contention.** 1000 payments of 1000 taka fired at a single student whose payable
+is 500000, at 64 concurrent — exactly half the money can legally be taken:
 
 ```
-Duration        : 2.12 s
-Throughput      : 235.6 payments/sec
-201 Created     : 500
-Latency p50     : 260 ms
-Latency p99     : 318 ms
-
-[PASS] receipt series gapless                 0000001..0000500, 500 issued
-[PASS] no student overpaid                    0 of 1
-```
-
-Throughput barely moves between the two, because the bottleneck is the per-branch receipt
-counter rather than the per-student lock — a gapless, strictly ordered series cannot be
-produced concurrently, which is the trade-off the receipt rule demands.
-
-**Due ceiling under contention — 1000 payments of 1000 taka at one student with 500000 payable.**
-Exactly half the money can legally be taken.
-
-```
-Duration        : 2.46 s
-Throughput      : 406.7 payments/sec
 201 Created     : 500
 422 Over due    : 500
 Other/failed    : 0
-Latency p99     : 425 ms
 
 [PASS] receipt series gapless                 0000001..0000500, 500 issued
 [PASS] no student overpaid                    0 of 1
 [PASS] paid total matches ledger              0 of 1 disagree
 ```
 
-Exactly 500 accepted and exactly 500 refused — not 499, not 501 — with 64 cashiers racing on
-one student. The gapless check matters most here: the 500 rejected payments consumed **no**
-receipt numbers, because the number is allocated inside the payment transaction and handed
-back when that transaction rolls back.
+Exactly 500 accepted and exactly 500 refused — not 499, not 501. The gapless check matters most
+here: the 500 rejected payments consumed **no** receipt numbers, because a number is allocated
+inside the payment transaction and handed back when that transaction rolls back.
+
+**Where the bottleneck actually is.** Concentrating all 1000 payments on a single student is
+*faster* than spreading them over twenty:
+
+| 1000 payments, 64 concurrent, all accepted | Throughput | p50 | p99 |
+|---|---|---|---|
+| Spread over 20 students | 130.2/sec | 338 ms | 2727 ms |
+| All on 1 student | 205.6/sec | 300 ms | 506 ms |
+
+That rules out the per-student advisory lock as the limit — if it were, the single-student run would
+be the slower one. Both runs draw from the same per-branch receipt counter, and that shared counter
+is the real serialisation point; spreading across students only adds row and page contention in
+PostgreSQL without relieving it. A gapless, strictly ordered series cannot be produced concurrently,
+which is the trade-off the receipt rule demands.
+
+## Further reading
+
+- `DECISIONS.md` — why the system is built this way, and the trade-offs taken
+- `AI_USAGE.md` — how AI tools were used, and what they got wrong
